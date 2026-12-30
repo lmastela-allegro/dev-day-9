@@ -1,0 +1,12 @@
+{
+  "name": "offline-todo",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Offline-first to-do list (Service Worker + IndexedDB + sync z serwerem)",
+  "scripts": {
+    "start": "node server/server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

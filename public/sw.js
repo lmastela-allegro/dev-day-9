@@ -1,6 +1,6 @@
 importScripts('/db.js', '/sync.js');
 
-const CACHE = 'todo-shell-v1';
+const CACHE = 'todo-shell-v2';
 const SHELL = [
   '/',
   '/index.html',
@@ -45,4 +45,38 @@ self.addEventListener('fetch', (event) => {
 
 self.addEventListener('sync', (event) => {
   if (event.tag === 'sync-todos') event.waitUntil(TodoSync.sync());
+});
+
+self.addEventListener('push', (event) => {
+  let data = {};
+  try {
+    data = event.data ? event.data.json() : {};
+  } catch {}
+
+  event.waitUntil(
+    (async () => {
+      if (data.type === 'overdue') {
+        await TodoDB.markNotified(data.id, data.dueAt).catch(() => {});
+        await self.registration.showNotification('Minął termin zadania', {
+          body: data.text,
+          tag: data.id,
+          data: { url: '/' },
+        });
+      } else {
+        await self.registration.showNotification('Lista zadań', { body: 'Masz zadania po terminie.' });
+      }
+    })()
+  );
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  event.waitUntil(
+    (async () => {
+      const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      const existing = windows.find((c) => new URL(c.url).origin === self.location.origin);
+      if (existing) return existing.focus();
+      return self.clients.openWindow('/');
+    })()
+  );
 });

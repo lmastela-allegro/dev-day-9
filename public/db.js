@@ -1,18 +1,24 @@
 // Minimal Promise wrapper over IndexedDB. Classic script: shared by page and Service Worker.
 (function (global) {
   const DB_NAME = 'todo-db';
-  const DB_VERSION = 1;
+  const DB_VERSION = 2;
   let dbPromise = null;
 
   function open() {
     if (dbPromise) return dbPromise;
     dbPromise = new Promise((resolve, reject) => {
       const request = indexedDB.open(DB_NAME, DB_VERSION);
-      request.onupgradeneeded = () => {
+      request.onupgradeneeded = (event) => {
         const db = request.result;
-        const todos = db.createObjectStore('todos', { keyPath: 'id' });
-        todos.createIndex('dueAt', 'dueAt');
-        db.createObjectStore('outbox', { keyPath: 'seq', autoIncrement: true });
+        if (event.oldVersion < 1) {
+          const todos = db.createObjectStore('todos', { keyPath: 'id' });
+          todos.createIndex('dueAt', 'dueAt');
+          db.createObjectStore('outbox', { keyPath: 'seq', autoIncrement: true });
+        }
+        if (event.oldVersion < 2) {
+          // todo id -> dueAt for which a notification was already shown
+          db.createObjectStore('notified', { keyPath: 'id' });
+        }
       };
       request.onsuccess = () => {
         const db = request.result;
@@ -69,8 +75,9 @@
     },
 
     deleteTodo(id) {
-      return tx(['todos', 'outbox'], 'readwrite', (t) => {
+      return tx(['todos', 'outbox', 'notified'], 'readwrite', (t) => {
         t.objectStore('todos').delete(id);
+        t.objectStore('notified').delete(id);
         t.objectStore('outbox').add({ op: 'delete', id });
       });
     },
@@ -86,6 +93,17 @@
     removeOutboxEntry(seq) {
       return tx(['outbox'], 'readwrite', (t) => {
         t.objectStore('outbox').delete(seq);
+      });
+    },
+
+    async getNotified() {
+      const entries = await tx(['notified'], 'readonly', (t) => req(t.objectStore('notified').getAll()));
+      return new Map(entries.map((e) => [e.id, e.dueAt]));
+    },
+
+    markNotified(id, dueAt) {
+      return tx(['notified'], 'readwrite', (t) => {
+        t.objectStore('notified').put({ id, dueAt });
       });
     },
 

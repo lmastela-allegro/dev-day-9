@@ -121,11 +121,97 @@
   // Refresh overdue highlighting.
   setInterval(render, 60000);
 
+  // --- Notifications ---------------------------------------------------------
+
+  const notifyBtn = document.getElementById('notify-btn');
+  const NOTIFY_WINDOW_MS = 60 * 60 * 1000; // same as server: skip stale overdue tasks
+  const pushSupported = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+
+  function renderNotifyButton() {
+    if (!('Notification' in window) || !('serviceWorker' in navigator)) return;
+    notifyBtn.hidden = false;
+    const permission = Notification.permission;
+    notifyBtn.disabled = permission !== 'default';
+    notifyBtn.textContent =
+      permission === 'granted' ? 'Powiadomienia włączone'
+        : permission === 'denied' ? 'Powiadomienia zablokowane'
+        : 'Włącz powiadomienia';
+  }
+
+  function urlBase64ToUint8Array(base64) {
+    const padded = (base64 + '='.repeat((4 - (base64.length % 4)) % 4)).replace(/-/g, '+').replace(/_/g, '/');
+    return Uint8Array.from(atob(padded), (c) => c.charCodeAt(0));
+  }
+
+  // Ensures a push subscription exists and is registered on the server. Silently retried later when offline.
+  async function ensurePushSubscription() {
+    if (!pushSupported || Notification.permission !== 'granted') return;
+    try {
+      const reg = await navigator.serviceWorker.ready;
+      let subscription = await reg.pushManager.getSubscription();
+      if (!subscription) {
+        const res = await fetch('/api/push/key', { cache: 'no-store' });
+        const { publicKey } = await res.json();
+        subscription = await reg.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64ToUint8Array(publicKey),
+        });
+      }
+      await fetch('/api/push/subscribe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(subscription),
+      });
+    } catch (e) {
+      console.warn('Push subscription not registered (will retry):', e);
+    }
+  }
+
+  // Local notifications while the app is open (also works offline).
+  async function checkOverdueLocal() {
+    if (!('Notification' in window) || Notification.permission !== 'granted') return;
+    if (!('serviceWorker' in navigator)) return;
+    const reg = await navigator.serviceWorker.ready;
+    const [todos, notified] = await Promise.all([TodoDB.getAllTodos(), TodoDB.getNotified()]);
+    const now = Date.now();
+    let anyNew = false;
+
+    for (const todo of todos) {
+      const due = Date.parse(todo.dueAt);
+      if (todo.done || due > now || notified.get(todo.id) === todo.dueAt) continue;
+      await TodoDB.markNotified(todo.id, todo.dueAt);
+      anyNew = true;
+      if (now - due <= NOTIFY_WINDOW_MS) {
+        // Same tag as server push, so a later push replaces this notification instead of duplicating it.
+        await reg.showNotification('Minął termin zadania', {
+          body: todo.text,
+          tag: todo.id,
+          data: { url: '/' },
+        });
+      }
+    }
+    if (anyNew) render();
+  }
+
+  notifyBtn.addEventListener('click', async () => {
+    await Notification.requestPermission();
+    renderNotifyButton();
+    await ensurePushSubscription();
+    checkOverdueLocal();
+  });
+
+  setInterval(() => checkOverdueLocal().catch(console.error), 5000);
+  window.addEventListener('online', ensurePushSubscription);
+
+  // ---------------------------------------------------------------------------
+
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('/sw.js').catch((e) => console.error('SW registration failed', e));
   }
   navigator.storage?.persist?.();
 
   renderConnection();
+  renderNotifyButton();
+  ensurePushSubscription();
   render().then(() => TodoSync.sync().catch(() => {}));
 })();

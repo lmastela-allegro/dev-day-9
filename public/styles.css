@@ -34,6 +34,18 @@ h1 { margin: 0 0 1rem; font-size: 1.75rem; }
 .status .offline { background: #fee2e2; color: #991b1b; }
 #pending { background: #fef3c7; color: #92400e; }
 
+.status .notify {
+  padding: .2rem .6rem;
+  border-radius: 999px;
+  font-size: inherit;
+}
+.status .notify:disabled {
+  cursor: default;
+  background: #e5e7eb;
+  border-color: #e5e7eb;
+  color: #374151;
+}
+
 form {
   display: flex;
   gap: .5rem;

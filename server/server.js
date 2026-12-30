@@ -5,6 +5,14 @@ const path = require('path');
 const PORT = Number(process.env.PORT) || 3000;
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const DATA_FILE = path.join(__dirname, 'data.json');
+const SUBSCRIPTIONS_FILE = path.join(__dirname, 'subscriptions.json');
+const NOTIFIED_FILE = path.join(__dirname, 'notified.json');
+const VAPID_FILE = path.join(__dirname, 'vapid.json');
+const VAPID_SUBJECT = process.env.VAPID_SUBJECT || 'mailto:admin@example.com';
+
+const OVERDUE_CHECK_INTERVAL_MS = 5000;
+// Tasks overdue for longer than this are not notified (avoids a burst of stale notifications).
+const NOTIFY_WINDOW_MS = 60 * 60 * 1000;
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -17,21 +25,28 @@ const MIME = {
   '.ico': 'image/x-icon',
 };
 
-function loadTodos() {
+function loadJson(file, fallback) {
   try {
-    return JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
   } catch {
-    return {};
+    return fallback;
   }
 }
 
-let todos = loadTodos();
-
-function saveTodos() {
-  const tmp = DATA_FILE + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(todos, null, 2));
-  fs.renameSync(tmp, DATA_FILE);
+function saveJson(file, value) {
+  const tmp = file + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(value, null, 2));
+  fs.renameSync(tmp, file);
 }
+
+const todos = loadJson(DATA_FILE, {});
+// endpoint -> PushSubscription
+const subscriptions = loadJson(SUBSCRIPTIONS_FILE, {});
+// todo id -> dueAt for which a notification was already sent
+const notified = loadJson(NOTIFIED_FILE, {});
+
+let vapid = loadJson(VAPID_FILE, null);
+let webpush;
 
 function sendJson(res, status, body) {
   res.writeHead(status, { 'Content-Type': MIME['.json'], 'Cache-Control': 'no-store' });
@@ -69,7 +84,52 @@ function isValidTodo(t) {
   );
 }
 
+function isValidSubscription(s) {
+  return (
+    s &&
+    typeof s.endpoint === 'string' &&
+    /^https:\/\//.test(s.endpoint) &&
+    s.keys &&
+    typeof s.keys.p256dh === 'string' &&
+    typeof s.keys.auth === 'string'
+  );
+}
+
+async function handlePushApi(req, res, pathname) {
+  if (pathname === '/api/push/key' && req.method === 'GET') {
+    return sendJson(res, 200, { publicKey: vapid.publicKey });
+  }
+
+  if (req.method !== 'POST') return sendJson(res, 405, { error: 'Method not allowed' });
+
+  let body;
+  try {
+    body = await readBody(req);
+  } catch {
+    return sendJson(res, 400, { error: 'Invalid JSON' });
+  }
+
+  if (pathname === '/api/push/subscribe') {
+    if (!isValidSubscription(body)) return sendJson(res, 400, { error: 'Invalid subscription' });
+    subscriptions[body.endpoint] = { endpoint: body.endpoint, keys: body.keys };
+    saveJson(SUBSCRIPTIONS_FILE, subscriptions);
+    return sendJson(res, 201, { ok: true });
+  }
+
+  if (pathname === '/api/push/unsubscribe') {
+    if (subscriptions[body.endpoint]) {
+      delete subscriptions[body.endpoint];
+      saveJson(SUBSCRIPTIONS_FILE, subscriptions);
+    }
+    return sendJson(res, 200, { ok: true });
+  }
+
+  return sendJson(res, 404, { error: 'Not found' });
+}
+
 async function handleApi(req, res, pathname) {
+  if (pathname.startsWith('/api/push/')) return handlePushApi(req, res, pathname);
+
   if (pathname === '/api/todos' && req.method === 'GET') {
     return sendJson(res, 200, Object.values(todos));
   }
@@ -100,14 +160,18 @@ async function handleApi(req, res, pathname) {
       return sendJson(res, 409, existing);
     }
     todos[id] = todo;
-    saveTodos();
+    saveJson(DATA_FILE, todos);
     return sendJson(res, 200, todo);
   }
 
   if (req.method === 'DELETE') {
     if (todos[id]) {
       delete todos[id];
-      saveTodos();
+      saveJson(DATA_FILE, todos);
+    }
+    if (notified[id]) {
+      delete notified[id];
+      saveJson(NOTIFIED_FILE, notified);
     }
     res.writeHead(204);
     return res.end();
@@ -136,22 +200,90 @@ function serveStatic(req, res, pathname) {
   });
 }
 
-const server = http.createServer((req, res) => {
-  const { pathname } = new URL(req.url, `http://${req.headers.host}`);
-  console.log(`${req.method} ${pathname}`);
-  if (pathname.startsWith('/api/')) {
-    handleApi(req, res, pathname).catch((e) => {
-      console.error(e);
-      sendJson(res, 500, { error: 'Internal error' });
-    });
-  } else if (req.method === 'GET' || req.method === 'HEAD') {
-    serveStatic(req, res, pathname);
-  } else {
-    res.writeHead(405);
-    res.end();
-  }
-});
+async function sendToAll(payload) {
+  const body = JSON.stringify(payload);
+  const options = {
+    TTL: 24 * 60 * 60,
+    urgency: 'high',
+    topic: payload.id.replace(/[^\w-]/g, '').slice(0, 32),
+    vapidDetails: { subject: VAPID_SUBJECT, publicKey: vapid.publicKey, privateKey: vapid.privateKey },
+  };
+  let removed = false;
+  await Promise.all(
+    Object.values(subscriptions).map(async (sub) => {
+      try {
+        await webpush.sendNotification(sub, body, options);
+      } catch (e) {
+        if (e.statusCode === 404 || e.statusCode === 410) {
+          delete subscriptions[sub.endpoint];
+          removed = true;
+        } else {
+          console.error('Push failed:', e.statusCode || '', e.body || e.message);
+        }
+      }
+    })
+  );
+  if (removed) saveJson(SUBSCRIPTIONS_FILE, subscriptions);
+}
 
-server.listen(PORT, () => {
-  console.log(`Serwer działa: http://localhost:${PORT}`);
+let checking = false;
+
+async function checkOverdue() {
+  if (checking) return;
+  checking = true;
+  try {
+    const now = Date.now();
+    let changed = false;
+    for (const todo of Object.values(todos)) {
+      const due = Date.parse(todo.dueAt);
+      if (todo.done || due > now || notified[todo.id] === todo.dueAt) continue;
+      notified[todo.id] = todo.dueAt;
+      changed = true;
+      if (now - due <= NOTIFY_WINDOW_MS) {
+        console.log(`Powiadomienie: "${todo.text}"`);
+        await sendToAll({ type: 'overdue', id: todo.id, text: todo.text, dueAt: todo.dueAt });
+      }
+    }
+    if (changed) saveJson(NOTIFIED_FILE, notified);
+  } catch (e) {
+    console.error('Overdue check failed:', e);
+  } finally {
+    checking = false;
+  }
+}
+
+async function main() {
+  webpush = await import('web-push');
+  if (!vapid) {
+    vapid = webpush.generateVAPIDKeys();
+    saveJson(VAPID_FILE, vapid);
+    console.log('Wygenerowano klucze VAPID (server/vapid.json)');
+  }
+
+  const server = http.createServer((req, res) => {
+    const { pathname } = new URL(req.url, `http://${req.headers.host}`);
+    console.log(`${req.method} ${pathname}`);
+    if (pathname.startsWith('/api/')) {
+      handleApi(req, res, pathname).catch((e) => {
+        console.error(e);
+        sendJson(res, 500, { error: 'Internal error' });
+      });
+    } else if (req.method === 'GET' || req.method === 'HEAD') {
+      serveStatic(req, res, pathname);
+    } else {
+      res.writeHead(405);
+      res.end();
+    }
+  });
+
+  server.listen(PORT, () => {
+    console.log(`Serwer działa: http://localhost:${PORT}`);
+  });
+
+  setInterval(checkOverdue, OVERDUE_CHECK_INTERVAL_MS);
+}
+
+main().catch((e) => {
+  console.error(e);
+  process.exit(1);
 });

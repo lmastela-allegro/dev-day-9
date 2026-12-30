@@ -4,7 +4,8 @@
   "private": true,
   "description": "Offline-first to-do list (Service Worker + IndexedDB + sync z serwerem)",
   "scripts": {
-    "start": "node server/server.js"
+    "start": "node server/server.js",
+    "tunnel": "cloudflared tunnel --url http://localhost:${PORT:-3000}"
   },
   "engines": {
     "node": ">=18"

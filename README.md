@@ -12,6 +12,23 @@ npm start
 
 Otwórz http://localhost:3000.
 
+## Uruchomienie na telefonie (tunel HTTPS)
+
+Service Worker wymaga HTTPS (lub `localhost`), więc adres `http://192.168.x.x:3000` nie wystarczy. Najprościej użyć Cloudflare Quick Tunnel (bez konta):
+
+```bash
+brew install cloudflared   # jednorazowo
+npm start                  # terminal 1
+npm run tunnel             # terminal 2
+```
+
+Otwórz na telefonie adres `https://….trycloudflare.com` wypisany przez `cloudflared`.
+
+Uwagi:
+- Adres zmienia się przy każdym uruchomieniu tunelu – nowy adres to nowy cache i pusta IndexedDB (dane zsynchronizują się z serwera). Nie wyłączaj tunelu w trakcie testów.
+- Dopóki tunel działa, aplikacja jest publicznie dostępna bez logowania. Po testach zamknij tunel (Ctrl+C).
+- Test offline na telefonie: włącz tryb samolotowy i odśwież stronę.
+
 ## Architektura
 
 - `server/server.js` – serwuje `public/` oraz API (`GET /api/todos`, `PUT /api/todos/:id`, `DELETE /api/todos/:id`), dane w `server/data.json`. Konflikty: wygrywa nowszy `updatedAt`.
